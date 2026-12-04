@@ -25,6 +25,27 @@ Made by **reo**.
 
 ## Install
 
+### Easy install (one command)
+
+Open **PowerShell** and paste this:
+
+```powershell
+irm https://raw.githubusercontent.com/Sirrvin/AwayRecap/main/install.ps1 | iex
+```
+
+Or download **AwayRecap-Installer.bat** from [Releases](https://github.com/Sirrvin/AwayRecap/releases) and double-click it.
+
+The installer:
+
+1. Installs anything missing (Git, Node.js, pnpm and ffmpeg) with winget.
+2. Downloads Vencord's source into your user folder, or uses the copy you already have there.
+3. Adds AwayRecap and builds Vencord.
+4. Installs it into Discord. A small window opens so you can pick which Discord to use.
+
+When it's done, quit Discord from the system tray and open it again. AwayRecap is on by default. Run the same command again any time to update.
+
+### Manual install
+
 1. Go to your Vencord source folder and clone this repo into `src/userplugins`. The folder name must end in `.discordDesktop`:
 
    ```powershell
