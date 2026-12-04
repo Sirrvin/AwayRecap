@@ -226,12 +226,13 @@ function SessionView({ session, close }: { session: Session; close(): void; }) {
                 </Stat>}
             </div>
 
-            {(live || session.interrupted || session.recordingError || rec?.error || (rec && !rec.hasAudio) || media.error) && (
+            {(live || session.interrupted || session.recordingError || rec?.error || rec?.micError || (rec && !rec.hasAudio) || media.error) && (
                 <div className="vc-ar-notices">
                     {live && <Notice tone="info">You're away right now. This recap is still being written{rec ? " and recorded. The recording becomes playable when you're back" : ""}.</Notice>}
                     {session.interrupted && <Notice tone="warn">Discord closed while you were away, so this recap stops at {formatTime(session.endedAt!)}.</Notice>}
                     {session.recordingError && <Notice tone="warn">Couldn't record the call: {session.recordingError}</Notice>}
                     {rec?.error && <Notice tone="warn">The recording had a problem: {rec.error}</Notice>}
+                    {rec?.micError && <Notice tone="warn">Your microphone wasn't recorded: {rec.micError}</Notice>}
                     {rec && !rec.hasAudio && <Notice tone="warn">Windows didn't share system audio, so this recording has no sound.</Notice>}
                     {media.error && <Notice tone="warn">{media.error}</Notice>}
                 </div>

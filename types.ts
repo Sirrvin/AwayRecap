@@ -114,6 +114,8 @@ export interface Recording {
     endedAt?: number;
     bytes?: number;
     hasAudio: boolean;
+    mic?: string;
+    micError?: string;
     error?: string;
 }
 

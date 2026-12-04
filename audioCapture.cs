@@ -1,7 +1,10 @@
-// Records the audio of one process tree (Discord) with WASAPI process loopback and writes
-// 48 kHz stereo s16le PCM to stdout. Silence is padded in so the stream always matches wall-clock time.
-// Usage: audioCapture.exe <pid> [exclude]   Stops when stdin closes.
+// Records the audio of one process tree (Discord) with WASAPI process loopback, optionally mixed with a
+// microphone, and writes 48 kHz stereo s16le PCM to stdout. Silence is padded in so the stream always
+// matches wall-clock time.
+// Usage: audioCapture.exe <pid> [--mic <name|default>] [--muted]
+// stdin: "mic on" / "mic off" toggles the microphone; closing stdin stops recording.
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -18,6 +21,12 @@ static class AudioCapture
     struct BlobVariant { public ushort vt; public ushort r1, r2, r3; public uint cbSize; public IntPtr pBlobData; }
 
     [StructLayout(LayoutKind.Sequential)]
+    struct StringVariant { public ushort vt; public ushort r1, r2, r3; public IntPtr value; public IntPtr pad; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct PropertyKey { public Guid fmtid; public int pid; }
+
+    [StructLayout(LayoutKind.Sequential)]
     struct WaveFormat { public ushort tag, channels; public uint rate, bytesPerSec; public ushort blockAlign, bits, cbSize; }
 
     [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -28,6 +37,38 @@ static class AudioCapture
 
     [ComImport, Guid("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAgileObject { }
+
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    class MMDeviceEnumerator { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+    }
+
+    [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceCollection
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int Item(int index, out IMMDevice device);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate([MarshalAs(UnmanagedType.LPStruct)] Guid iid, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object iface);
+        [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
+    }
+
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IPropertyStore
+    {
+        [PreserveSig] int GetCount(out int count);
+        [PreserveSig] int GetAt(int index, out PropertyKey key);
+        [PreserveSig] int GetValue(ref PropertyKey key, out StringVariant value);
+    }
 
     [ComImport, Guid("1CB9AD4C-DBFA-4c32-B178-C2F568A703B2"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioClient
@@ -70,7 +111,17 @@ static class AudioCapture
         }
     }
 
+    // One audio source feeding the mixer. Total counts every frame queued, including padded silence.
+    class Source
+    {
+        public IAudioCaptureClient Capture;
+        public readonly List<short> Samples = new List<short>();
+        public long Total;
+        public bool Enabled = true;
+    }
+
     static volatile bool stopping;
+    static volatile bool micOn = true;
 
     [MTAThread]
     static int Main(string[] args)
@@ -79,12 +130,31 @@ static class AudioCapture
         catch (Exception e) { Console.Error.WriteLine(e.Message); return 1; }
     }
 
-    static int Run(string[] args)
+    static IntPtr FormatPointer()
     {
-        uint pid = uint.Parse(args[0]);
-        bool exclude = args.Length > 1 && args[1] == "exclude";
+        var format = new WaveFormat { tag = 1, channels = Channels, rate = Rate, bytesPerSec = Rate * BlockAlign, blockAlign = BlockAlign, bits = 16 };
+        IntPtr ptr = Marshal.AllocHGlobal(Marshal.SizeOf(format));
+        Marshal.StructureToPtr(format, ptr, false);
+        return ptr;
+    }
 
-        var activation = new ActivationParams { ActivationType = 1, TargetProcessId = pid, LoopbackMode = exclude ? 1 : 0 };
+    static IAudioCaptureClient Open(IAudioClient client, uint flags, IntPtr readyEvent)
+    {
+        // AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, so every source arrives as 48 kHz stereo s16.
+        int hr = client.Initialize(0, flags | 0x80000000 | 0x08000000, 2000000, 0, FormatPointer(), IntPtr.Zero);
+        if (hr != 0) throw new Exception("Audio initialize failed: 0x" + hr.ToString("X8"));
+        if (readyEvent != IntPtr.Zero) client.SetEventHandle(readyEvent);
+        object service;
+        hr = client.GetService(typeof(IAudioCaptureClient).GUID, out service);
+        if (hr != 0) throw new Exception("Audio capture service failed: 0x" + hr.ToString("X8"));
+        hr = client.Start();
+        if (hr != 0) throw new Exception("Audio start failed: 0x" + hr.ToString("X8"));
+        return (IAudioCaptureClient)service;
+    }
+
+    static IAudioClient ProcessLoopback(uint pid)
+    {
+        var activation = new ActivationParams { ActivationType = 1, TargetProcessId = pid, LoopbackMode = 0 };
         IntPtr activationPtr = Marshal.AllocHGlobal(Marshal.SizeOf(activation));
         Marshal.StructureToPtr(activation, activationPtr, false);
         var blob = new BlobVariant { vt = 65, cbSize = (uint)Marshal.SizeOf(activation), pBlobData = activationPtr };
@@ -96,66 +166,162 @@ static class AudioCapture
         ActivateAudioInterfaceAsync("VAD\\Process_Loopback", typeof(IAudioClient).GUID, blobPtr, handler, out op);
         if (!handler.Done.WaitOne(5000)) throw new Exception("Audio activation timed out");
         if (handler.Result != 0) throw new Exception("Audio activation failed: 0x" + handler.Result.ToString("X8"));
-        var client = (IAudioClient)handler.Client;
+        return (IAudioClient)handler.Client;
+    }
 
-        var format = new WaveFormat { tag = 1, channels = Channels, rate = Rate, bytesPerSec = Rate * BlockAlign, blockAlign = BlockAlign, bits = 16 };
-        IntPtr formatPtr = Marshal.AllocHGlobal(Marshal.SizeOf(format));
-        Marshal.StructureToPtr(format, formatPtr, false);
+    static string FriendlyName(IMMDevice device)
+    {
+        IPropertyStore store;
+        if (device.OpenPropertyStore(0, out store) != 0) return "";
+        var key = new PropertyKey { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 14 };
+        StringVariant value;
+        if (store.GetValue(ref key, out value) != 0 || value.vt != 31) return "";
+        return Marshal.PtrToStringUni(value.value) ?? "";
+    }
 
-        // LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
-        int hr = client.Initialize(0, 0x00020000 | 0x00040000 | 0x80000000 | 0x08000000, 2000000, 0, formatPtr, IntPtr.Zero);
-        if (hr != 0) throw new Exception("Audio initialize failed: 0x" + hr.ToString("X8"));
+    static IMMDevice FindMic(string name)
+    {
+        var enumerator = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+        IMMDevice device;
+        if (name != "default")
+        {
+            IMMDeviceCollection devices;
+            int count;
+            if (enumerator.EnumAudioEndpoints(1, 1, out devices) == 0 && devices.GetCount(out count) == 0)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (devices.Item(i, out device) != 0) continue;
+                    string friendly = FriendlyName(device);
+                    if (friendly.Equals(name, StringComparison.OrdinalIgnoreCase)) return device;
+                }
+                for (int i = 0; i < count; i++)
+                {
+                    if (devices.Item(i, out device) != 0) continue;
+                    string friendly = FriendlyName(device);
+                    if (friendly.Length > 0 && (friendly.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0 || name.IndexOf(friendly, StringComparison.OrdinalIgnoreCase) >= 0)) return device;
+                }
+            }
+        }
+        // Discord's "Default" device is Windows' default microphone; fall back to the communications one.
+        if (enumerator.GetDefaultAudioEndpoint(1, 0, out device) == 0) return device;
+        return enumerator.GetDefaultAudioEndpoint(1, 2, out device) == 0 ? device : null;
+    }
+
+    static void Drain(Source source, ref byte[] buffer, bool silence)
+    {
+        uint packet;
+        while (source.Capture.GetNextPacketSize(out packet) == 0 && packet > 0)
+        {
+            IntPtr data; uint frames, flags; ulong a, b;
+            if (source.Capture.GetBuffer(out data, out frames, out flags, out a, out b) != 0) break;
+            int bytes = (int)frames * BlockAlign;
+            if (bytes > buffer.Length) buffer = new byte[bytes];
+            bool mute = silence || (flags & 0x2) != 0;
+            if (!mute) Marshal.Copy(data, buffer, 0, bytes);
+            source.Capture.ReleaseBuffer(frames);
+            for (int i = 0; i < bytes; i += 2) source.Samples.Add(mute ? (short)0 : BitConverter.ToInt16(buffer, i));
+            source.Total += frames;
+        }
+    }
+
+    // Windows sends nothing while a source is silent; fill the gap so everything stays in sync.
+    static void Pad(Source source, long expected)
+    {
+        if (expected - source.Total <= Rate / 10) return;
+        long frames = expected - source.Total - Rate / 50;
+        for (long i = 0; i < frames * Channels; i++) source.Samples.Add(0);
+        source.Total += frames;
+    }
+
+    static int Run(string[] args)
+    {
+        uint pid = uint.Parse(args[0]);
+        string micName = null;
+        for (int i = 1; i < args.Length; i++)
+        {
+            if (args[i] == "--mic" && i + 1 < args.Length) micName = args[++i];
+            else if (args[i] == "--muted") micOn = false;
+        }
 
         var ready = new AutoResetEvent(false);
-        client.SetEventHandle(ready.SafeWaitHandle.DangerousGetHandle());
-        object service;
-        hr = client.GetService(typeof(IAudioCaptureClient).GUID, out service);
-        if (hr != 0) throw new Exception("Audio capture service failed: 0x" + hr.ToString("X8"));
-        var capture = (IAudioCaptureClient)service;
+        var loop = new Source { Capture = Open(ProcessLoopback(pid), 0x00020000 | 0x00040000, ready.SafeWaitHandle.DangerousGetHandle()) };
 
-        var stdin = new Thread(() => { try { while (Console.In.ReadLine() != null) { } } catch { } stopping = true; });
+        Source mic = null;
+        if (micName != null)
+        {
+            try
+            {
+                IMMDevice device = FindMic(micName);
+                if (device == null) throw new Exception("no microphone found");
+                object client;
+                int hr = device.Activate(typeof(IAudioClient).GUID, 23, IntPtr.Zero, out client);
+                if (hr != 0) throw new Exception("0x" + hr.ToString("X8"));
+                mic = new Source { Capture = Open((IAudioClient)client, 0, IntPtr.Zero) };
+                Console.Error.WriteLine("mic: " + FriendlyName(device));
+            }
+            catch (Exception e)
+            {
+                Console.Error.WriteLine("mic unavailable: " + e.Message);
+            }
+        }
+
+        var stdin = new Thread(() =>
+        {
+            try
+            {
+                string line;
+                while ((line = Console.In.ReadLine()) != null)
+                {
+                    if (line == "mic on") micOn = true;
+                    else if (line == "mic off") micOn = false;
+                }
+            }
+            catch { }
+            stopping = true;
+        });
         stdin.IsBackground = true;
         stdin.Start();
 
         Stream output = Console.OpenStandardOutput();
         byte[] buffer = new byte[Rate * BlockAlign];
-        byte[] zeros = new byte[Rate * BlockAlign / 5];
-        long written = 0;
+        byte[] mixed = new byte[Rate * BlockAlign];
         var clock = Stopwatch.StartNew();
-        hr = client.Start();
-        if (hr != 0) throw new Exception("Audio start failed: 0x" + hr.ToString("X8"));
         Console.Error.WriteLine("ready");
 
         while (!stopping)
         {
-            ready.WaitOne(50);
-            uint packet;
-            while (capture.GetNextPacketSize(out packet) == 0 && packet > 0)
+            ready.WaitOne(20);
+            Drain(loop, ref buffer, false);
+            if (mic != null) Drain(mic, ref buffer, !micOn);
+
+            long expected = clock.ElapsedMilliseconds * Rate / 1000;
+            Pad(loop, expected);
+            if (mic != null)
             {
-                IntPtr data; uint frames, flags; ulong a, b;
-                if (capture.GetBuffer(out data, out frames, out flags, out a, out b) != 0) break;
-                int bytes = (int)frames * BlockAlign;
-                if (bytes > buffer.Length) buffer = new byte[bytes];
-                if ((flags & 0x2) != 0) Array.Clear(buffer, 0, bytes);
-                else Marshal.Copy(data, buffer, 0, bytes);
-                capture.ReleaseBuffer(frames);
-                output.Write(buffer, 0, bytes);
-                written += frames;
+                Pad(mic, expected);
+                // The microphone's clock can run slightly fast; never let it drift more than 200 ms ahead.
+                int extra = mic.Samples.Count - loop.Samples.Count - Rate / 5 * Channels;
+                if (extra > 0) mic.Samples.RemoveRange(0, extra);
             }
 
-            // Windows sends nothing while Discord is silent; fill the gap so the timeline stays in sync.
-            long expected = clock.ElapsedMilliseconds * Rate / 1000;
-            while (expected - written > Rate / 10)
+            int count = mic == null ? loop.Samples.Count : Math.Min(loop.Samples.Count, mic.Samples.Count);
+            if (count == 0) continue;
+            if (count * 2 > mixed.Length) mixed = new byte[count * 2];
+            for (int i = 0; i < count; i++)
             {
-                long frames = Math.Min(expected - written - Rate / 50, zeros.Length / BlockAlign);
-                if (frames <= 0) break;
-                output.Write(zeros, 0, (int)frames * BlockAlign);
-                written += frames;
+                int value = loop.Samples[i] + (mic == null ? 0 : mic.Samples[i]);
+                if (value > short.MaxValue) value = short.MaxValue;
+                else if (value < short.MinValue) value = short.MinValue;
+                mixed[i * 2] = (byte)value;
+                mixed[i * 2 + 1] = (byte)(value >> 8);
             }
+            loop.Samples.RemoveRange(0, count);
+            if (mic != null) mic.Samples.RemoveRange(0, count);
+            output.Write(mixed, 0, count * 2);
             output.Flush();
         }
 
-        client.Stop();
         output.Flush();
         return 0;
     }

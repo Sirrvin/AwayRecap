@@ -40,6 +40,11 @@ export const settings = definePluginSettings({
             { label: "Don't record, only log activity", value: "off" },
         ],
     },
+    recordMic: {
+        type: OptionType.BOOLEAN,
+        description: "Include your own microphone in audio recordings (only while you're unmuted in Discord)",
+        default: true,
+    },
     quality: {
         type: OptionType.SELECT,
         description: "Video quality, only used when recording video (about 330 MB, 700 MB or 1.6 GB per hour)",

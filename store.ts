@@ -9,7 +9,7 @@ import { showNotification } from "@api/Notifications";
 import { Logger } from "@utils/Logger";
 import { PluginNative } from "@utils/types";
 import { findStoreLazy } from "@webpack";
-import { NavigationRouter, SelectedChannelStore, useEffect, UserStore, useState, VoiceStateStore } from "@webpack/common";
+import { MediaEngineStore, NavigationRouter, SelectedChannelStore, useEffect, UserStore, useState, VoiceStateStore } from "@webpack/common";
 
 import { AUDIO_ONLY, QUALITY, settings } from "./settings";
 import type { Attachment, ChannelInfo, ChatEvent, EmbedPreview, MemberState, MessageScope, Person, RoomSnapshot, Session, SessionSummary, SpeechSegment, TimelineEvent, VoiceAction, VoiceEvent } from "./types";
@@ -125,6 +125,25 @@ function closeSpeech(into: Collector, userId: string, at: number) {
     if (at - start >= 120) into.speech.push({ userId, start, end: at });
 }
 
+let micMuted = true;
+
+/** Your mic only goes into the recording while the others could actually hear you. */
+function selfMuted() {
+    const me = UserStore.getCurrentUser()?.id;
+    const mine = me ? room.members[me] : undefined;
+    return !mine || mine.mute || mine.serverMute || mine.deaf || mine.serverDeaf;
+}
+
+function discordMic() {
+    try {
+        const id = MediaEngineStore.getInputDeviceId();
+        const name = MediaEngineStore.getInputDevices()?.[id]?.name;
+        return !id || id === "default" || !name ? "default" : name;
+    } catch {
+        return "default";
+    }
+}
+
 export function checkRoom() {
     if (!state.running) return;
     const at = Date.now();
@@ -163,6 +182,10 @@ export function checkRoom() {
 
     for (const id of Object.keys(members)) rememberPerson(into, id, guildId);
     state.inVoice = !!channelId;
+    if (recordingFor && selfMuted() !== micMuted) {
+        micMuted = selfMuted();
+        void Native.setMicMuted(micMuted);
+    }
 
     if (changed || !into.snapshots.length) {
         room = { at, channelId, members };
@@ -511,7 +534,8 @@ async function beginRecording(session: Session) {
     try {
         const started = await Native.startRecording(video
             ? { video: true, ...(QUALITY[settings.store.quality] ?? QUALITY.saver) }
-            : { video: false, ...AUDIO_ONLY });
+            : { video: false, ...AUDIO_ONLY, mic: settings.store.recordMic ? discordMic() : undefined, micMuted: selfMuted() });
+        micMuted = selfMuted();
         if (state.live !== session) {
             await Native.stopRecording().catch(() => null);
             await Native.deleteFile(started.file).catch(() => { });
@@ -528,6 +552,8 @@ async function beginRecording(session: Session) {
             kind: started.kind,
             mime: started.mime,
             hasAudio: started.hasAudio,
+            mic: started.micDevice,
+            micError: started.micError,
             startedAt: Date.now(),
         };
         startStatus();

@@ -19,6 +19,9 @@ export interface RecordOptions {
     maxHeight: number;
     videoBitsPerSecond: number;
     audioBitsPerSecond: number;
+    /** Discord's microphone name ("default" for Windows' default), mixed into audio-only recordings */
+    mic?: string;
+    micMuted?: boolean;
 }
 
 export interface RecordStarted {
@@ -26,11 +29,13 @@ export interface RecordStarted {
     mime: string;
     kind: "video" | "audio";
     hasAudio: boolean;
+    micDevice?: string;
+    micError?: string;
 }
 
 type ActiveRecording =
     | { type: "window"; window: BrowserWindow; file: string; }
-    | { type: "process"; capture: ChildProcess; encoder: ChildProcess; file: string; finished: Promise<void>; };
+    | { type: "process"; capture: ChildProcess; encoder: ChildProcess; file: string; finished: Promise<void>; micDevice?: string; micError?: string; };
 
 let active: ActiveRecording | undefined;
 
@@ -174,11 +179,16 @@ async function captureExe() {
 
 // Records only Discord's own sound (every process Discord started), so it works no matter which
 // output device or mixer (Voicemeeter etc.) the audio goes to, and nothing else on the PC leaks in.
-async function startProcessAudio(file: string, bitrate: number): Promise<ActiveRecording> {
+async function startProcessAudio(file: string, bitrate: number, mic?: string, micMuted?: boolean): Promise<Extract<ActiveRecording, { type: "process"; }>> {
     const exe = await captureExe();
     const encoder = spawn("ffmpeg", ["-hide_banner", "-v", "error", "-y", "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
         "-c:a", "libopus", "-b:a", String(Math.round(bitrate / 1000)) + "k", file], { windowsHide: true, stdio: ["pipe", "ignore", "pipe"] });
-    const capture = spawn(exe, [String(process.pid)], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const args = [String(process.pid)];
+    if (mic) args.push("--mic", mic);
+    if (micMuted) args.push("--muted");
+    const capture = spawn(exe, args, { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    let micDevice: string | undefined;
+    let micError: string | undefined;
 
     const exited = (child: ChildProcess) => new Promise<void>(done => {
         if (child.exitCode != null) return done();
@@ -192,6 +202,8 @@ async function startProcessAudio(file: string, bitrate: number): Promise<ActiveR
             const timer = setTimeout(() => fail(new Error("The audio recorder did not start")), 8000);
             capture.stderr!.on("data", chunk => {
                 const text = String(chunk);
+                micDevice ??= /^mic: (.+)$/m.exec(text)?.[1]?.trim();
+                micError ??= /^mic unavailable: (.+)$/m.exec(text)?.[1]?.trim();
                 if (text.includes("ready")) {
                     clearTimeout(timer);
                     done();
@@ -209,7 +221,7 @@ async function startProcessAudio(file: string, bitrate: number): Promise<ActiveR
     }
 
     capture.stdout!.pipe(encoder.stdin!);
-    return { type: "process", capture, encoder, file, finished: Promise.all([exited(capture), exited(encoder)]).then(() => { }) };
+    return { type: "process", capture, encoder, file, micDevice, micError, finished: Promise.all([exited(capture), exited(encoder)]).then(() => { }) };
 }
 
 async function stopProcessAudio(rec: Extract<ActiveRecording, { type: "process"; }>) {
@@ -232,8 +244,9 @@ export async function startRecording(event: IpcMainInvokeEvent, options: RecordO
 
     if (!options.video) {
         try {
-            active = await startProcessAudio(file, options.audioBitsPerSecond);
-            return { file, mime: "audio/webm", kind: "audio", hasAudio: true };
+            const rec = await startProcessAudio(file, options.audioBitsPerSecond, options.mic, options.micMuted);
+            active = rec;
+            return { file, mime: "audio/webm", kind: "audio", hasAudio: true, micDevice: rec.micDevice, micError: rec.micError };
         } catch (error) {
             console.warn("[AwayRecap] Discord-only audio recording failed, falling back to system audio", error);
         }
@@ -278,6 +291,10 @@ export async function startRecording(event: IpcMainInvokeEvent, options: RecordO
         await rm(file, { force: true }).catch(() => { });
         throw error instanceof Error ? error : new Error(String(error));
     }
+}
+
+export function setMicMuted(_: IpcMainInvokeEvent, muted: boolean) {
+    if (active?.type === "process") active.capture.stdin?.write(muted ? "mic off\n" : "mic on\n");
 }
 
 export async function recordingStatus(_: IpcMainInvokeEvent) {
